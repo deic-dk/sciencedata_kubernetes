@@ -9,7 +9,7 @@ EXTRA_PORTS_FILE="/usr/local/etc/kube/pod_extra_ports.txt"
 SSH_PORTS_FILE="/usr/local/etc/kube/pod_ssh_ports.txt"
 
 echo "###" >&2
-echo "pod_name|container_name|image_name|pod_ip|node_ip|owner|age|status|ssh_port|ssh_username|https_port|uri|extra_ports|allowed_ips|keep_ports" >&2
+echo "pod_name|container_name|image_name|pod_ip|node_ip|owner|age|status|ssh_port|ssh_username|https_port|uri|extra_ports|allowed_ips|keep_ports|web_access" >&2
 echo "###" >&2
 
 owner="$1"
@@ -93,19 +93,30 @@ echo $(kubectl get pods ${labels:+"$labels"} ${ip_selector} --all-namespaces -o 
             owner="$user"
         fi
         ssh_port=`getService "${pod_name}-ssh" | jq -r '.spec.ports[].nodePort'`
-        # Allowed IPs from the SSH port's rules - or, without SSH, the https (Caddy) port's
-        # (which has a TCP and a UDP rule per address - hence the awk dedup)
-        allowed_ips=""
-        firewalled_port="${ssh_port:-${array[12]}}"
-        if [ -n "$firewalled_port" ]; then
-          allowed_ips=`sudo /usr/local/sbin/pod_iptables -t raw -S PREROUTING | grep ACCEPT | grep "dport $firewalled_port " | sed -E 's|.* -s (\S+) .*|\1|' | awk '!seen[$0]++'`
-          allowed_ips=`echo $allowed_ips | sed -E 's| +|,|g'`
-        fi
         extra_ports=`kubectl get service --all-namespaces | grep "${pod_name}\-extra" 2>/dev/null | sed -E 's|^.+-([0-9]+) +.+ +[0-9]+:([0-9]+)/.+|\1:\2|'`
         extra_ports=`echo $extra_ports | sed 's| |,|g'`
+        # Web access: public = no DROP rule on the https (Caddy) port
+        web_access=""
+        if [ -n "${array[12]}" ]; then
+          if [ `sudo /usr/local/sbin/pod_iptables -t raw -S PREROUTING | grep DROP | grep -c "dport ${array[12]} "` -eq 0 ]; then
+            web_access=public
+          else
+            web_access=private
+          fi
+        fi
+        # Allowed IPs from the SSH port's rules - or, without SSH, an extra port's, or the
+        # private https port's (TCP and UDP rule per address - hence the awk dedup)
+        allowed_ips=""
+        first_extra_port=`echo "$extra_ports" | tr ',' '\n' | head -1 | awk -F: '{print $2}'`
+        firewalled_port="${ssh_port:-$first_extra_port}"
+        [[ -z "$firewalled_port" && "$web_access" == "private" ]] && firewalled_port="${array[12]}"
+        if [ -n "$firewalled_port" ]; then
+          allowed_ips=`sudo /usr/local/sbin/pod_iptables -t raw -S PREROUTING | grep ACCEPT | grep "dport $firewalled_port " | sed -E 's|.* -s (\S+) .*|\1|; t; s|.*|0.0.0.0/0|' | awk '!seen[$0]++'`
+          allowed_ips=`echo $allowed_ips | sed -E 's| +|,|g'`
+        fi
         uri=`cat ${TMPDIR}/uri-${pod_name} 2>/dev/null`
         keep_ports=`getKeepPorts $pod_name`
-        printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n" "${array[0]}" "${array[1]}" "${array[2]}" \
+        printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n" "${array[0]}" "${array[1]}" "${array[2]}" \
         "${array[3]}" "${array[4]}" "$owner" "$diff_seconds" "$state:$status" "$ssh_port" "${array[11]}" \
-        "${array[12]}" "$uri" "$extra_ports" "$allowed_ips" "$keep_ports"
+        "${array[12]}" "$uri" "$extra_ports" "$allowed_ips" "$keep_ports" "$web_access"
 done

@@ -54,7 +54,7 @@ if [ -n "$https_port" ]; then
 		echo "Setting HTTPS port $https_port for $pod_name" >> $logfile
 		$run echo "$pod_name:$https_port" >> "$HTTPS_PORTS_FILE"
 	else
-		echo "HTTPS port $https_port already taken" | tee $logfile
+		echo "HTTPS port $https_port already taken" | tee -a $logfile
 		exit 1
 	fi
 fi
@@ -62,11 +62,11 @@ fi
 sed -i -E "/^$pod_name:/d" "$SSH_PORTS_FILE"
 if [ -n "$ssh_port" ]; then
 	# Extra check - has already been made when assigning the port
-	if [[ ! `grep ":$https_port$" "$SSH_PORTS_FILE"` ]]; then
+	if [[ ! `grep ":$ssh_port$" "$SSH_PORTS_FILE"` ]]; then
 		echo "Setting SSH port $ssh_port for $pod_name" >> $logfile
 		$run echo "$pod_name:$ssh_port" >> "$SSH_PORTS_FILE"
 	else
-		echo "SSH port $ssh_port already taken" | tee $logfile
+		echo "SSH port $ssh_port already taken" | tee -a $logfile
 		exit 1	
 	fi
 fi
@@ -77,6 +77,6 @@ if [ -n "$extra_ports" ]; then
 	extra_ports_spaces="`echo $extra_ports | sed 's| +||g'`"
 	extra_ports_spaces="`echo $extra_ports_spaces | sed 's|,| |g'`"
 	echo "Setting extra port $extra_ports_spaces for $pod_name" >> $logfile
-	$run echo "$pod_name:$extra_ports_spaces" >> "$SSH_PORTS_FILE"
+	$run echo "$pod_name:$extra_ports_spaces" >> "$EXTRA_PORTS_FILE"
 fi
 

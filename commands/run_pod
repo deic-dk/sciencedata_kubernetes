@@ -60,6 +60,8 @@ TMPDIR="/tmp"
 HTTPS_PORTS_FILE="/usr/local/etc/kube/pod_https_ports.txt"
 EXTRA_PORTS_FILE="/usr/local/etc/kube/pod_extra_ports.txt"
 SSH_PORTS_FILE="/usr/local/etc/kube/pod_ssh_ports.txt"
+# The owner's choice of public or private web address, per pod name (set_allowed_ips -w)
+WEB_ACCESS_FILE="/usr/local/etc/kube/pod_web_access.txt"
 POD_DISK_NODES_FILE="/usr/local/etc/kube/pod_disk_nodes.txt"
 
 yaml_file=""
@@ -73,6 +75,21 @@ nfs_files_path=""
 dryrun=
 
 #### Define slow functions to run in background after successful pod creation
+# k8s_name NAME: a valid Kubernetes object name (DNS-1123: lowercase letters, digits,
+# '-' and '.', alphanumeric at both ends, max 253) for a volume/claim named after a path.
+# Names that are already valid come back unchanged (existing volumes keep their names).
+# When characters had to be replaced (e.g. the '_' in a folder perovskite_web, which made
+# the volume and claim invalid and left the pod Pending for good), a short hash of the
+# original is appended, so a_b and a-b do not end up as the same volume.
+k8s_name() {
+	local name="$1" clean
+	clean=`echo "$name" | tr 'A-Z' 'a-z' | sed -E 's|[^a-z0-9.-]+|-|g; s|^[^a-z0-9]+||; s|[^a-z0-9]+$||'`
+	if [[ "$clean" != "$name" ]]; then
+		clean="${clean:0:240}-`echo -n "$name" | md5sum | cut -c1-8`"
+	fi
+	echo "${clean:0:253}"
+}
+
 start_reverse_proxy() {
 	# Wait (up to an hour) for the pod to get an address. A pod can sit in Pending
 	# for a long time (volume claim not bound yet, node cordoned, big image pull);
@@ -112,7 +129,7 @@ start_reverse_proxy() {
 				chown caddy:caddy "$caddyfile" "${caddyfile}.log"
 				sudo -u caddy bash -c "caddy run --adapter caddyfile --config '$caddyfile' &>> '${caddyfile}.log' &"
 			fi
-			kubectl exec --stdin ${pod_name} -- cat /tmp/URI 2>>"$logfile" > ${TMPDIR}/uri-${pod_name}
+			[[ -n "$wait_for_uri" ]] && kubectl exec --stdin ${pod_name} -- cat /tmp/URI 2>>"$logfile" > ${TMPDIR}/uri-${pod_name}
 			break
 		fi
 		sleep 10
@@ -134,6 +151,7 @@ start_reverse_proxy() {
 		# 5 minutes, then every 30 s up to 30 minutes in all - a service may take a
 		# while to come up. Stop early when the container writes /tmp/URI.none (no
 		# path coming) or the pod is gone.
+		[[ -n "$wait_for_uri" ]] || return 0
 		( for i in {1..110}; do
 				[[ $i -le 60 ]] && sleep 5 || sleep 30
 				kubectl get pod "$pod_name" >/dev/null 2>&1 || break
@@ -359,7 +377,7 @@ fi
 
 if [[ "$user_allowed" == 1 && "$yaml_group" != "" && "$yaml_group" != "null" ]]; then
 	echo "Checking group membership at https://${SCIENCEDATA_IP}/remote.php/groupadmin?action=isMember&group=${yaml_group}&member=${owner}" >> "$logfile"
-	gstatus=`curl --insecure "https://${SCIENCEDATA_IP}/remote.php/groupadmin?action=isMember&group=${yaml_group}&member=${owner}" | jq -r .status`
+	gstatus=`curl -sS --max-time 20 --insecure "https://${SCIENCEDATA_IP}/remote.php/groupadmin?action=isMember&group=${yaml_group}&member=${owner}" | jq -r .status`
 	if [[ "$gstatus" == "success" ]]; then
 		echo "Allowed group user $owner as member of $yaml_group" >> "$logfile"
 		user_allowed=0
@@ -372,6 +390,17 @@ if [[ "$user_allowed" == 1 ]]; then
 fi
 
 pod_base_name="`cat \"$yaml_file\" | yq -r .metadata.name | head -1`"
+# Images that write /tmp/URI (the path shown with the pod's address, e.g. a notebook
+# token) are marked in their manifest with the catalog annotation catalog/wait-for-token
+# (also read by user_pods). Only for those does start_reverse_proxy look for /tmp/URI;
+# for the others it used to ask for half an hour and log every miss in kube.log.
+wait_for_uri=`cat "$yaml_file" | yq -r '.metadata.annotations["catalog/wait-for-token"] // ""' | tr 'A-Z' 'a-z'`
+case "$wait_for_uri" in 1|true|yes) wait_for_uri=yes;; *) wait_for_uri="";; esac
+# Images meant to publish a web site (e.g. Jupyter Book) are marked catalog/public-web:
+# their web port starts open to everyone. All other ports - and the web port of the
+# other images - start closed to all but the allowed address.
+public_web=`cat "$yaml_file" | yq -r '.metadata.annotations["catalog/public-web"] // ""' | tr 'A-Z' 'a-z'`
+case "$public_web" in 1|true|yes) web_access=public;; *) web_access=private;; esac
 pod_name="${pod_base_name}-${owner_str}"
 
 # Append -1, -2, ... to the name while a pod with that name exists. This is only
@@ -400,8 +429,10 @@ if [ -n "$SCIENCEDATA_GUEST" ]; then
 	nfs_storage_path=""
 	nfs_files_path=""
 else
-# Check if $owner has a public home server configured, otherwise set to $SCIENCEDATA_PUBLIC_IP
-public_home_server=`curl --insecure "https://${SCIENCEDATA_IP}/${GET_USER_SERVER_URI}?user_id=${owner}&internal=no" | sed 's|\\/|/|g' | jq -r '.url' | grep -E 'https*://' | sed -E 's|^https*://||' 2>> "$logfile"`
+# Check if $owner has a public home server configured, otherwise set to $SCIENCEDATA_PUBLIC_IP.
+# All calls to ScienceData have a time limit: without one, an unreachable server hung
+# run_pod (and the user's browser) for good - e.g. the test silos from 2026-11-23.
+public_home_server=`curl -sS --max-time 20 --insecure "https://${SCIENCEDATA_IP}/${GET_USER_SERVER_URI}?user_id=${owner}&internal=no" | sed 's|\\/|/|g' | jq -r '.url' | grep -E 'https*://' | sed -E 's|^https*://||' 2>> "$logfile"`
 echo "Home server: $public_home_server" >> "$logfile"
 if [ -z "$public_home_server" ]; then
 	public_home_server=$SCIENCEDATA_PUBLIC_IP
@@ -410,7 +441,7 @@ fi
 # HOME_SERVER_PROTOCOL (default https) is what the pod uses towards HOME_SERVER; run_pod.php sets http for the test silos
 # Check if home_server is set, otherwise check if $owner has a home server configured, finally to $SCIENCEDATA_IP
 if [ -z $home_server ]; then
-	home_server=`curl --insecure "https://${SCIENCEDATA_IP}/${GET_USER_SERVER_URI}?user_id=${owner}&internal=yes" | sed 's|\\/|/|g' | jq -r '.url' | grep -E 'https*://' | sed -E 's|^https*://||' 2> /dev/null`
+	home_server=`curl -sS --max-time 20 --insecure "https://${SCIENCEDATA_IP}/${GET_USER_SERVER_URI}?user_id=${owner}&internal=yes" | sed 's|\\/|/|g' | jq -r '.url' | grep -E 'https*://' | sed -E 's|^https*://||' 2> /dev/null`
 fi
 fi
 
@@ -432,20 +463,29 @@ if [[ -n "$nfs_storage_path" || -n "$nfs_files_path" ]]; then
 	if [ -z $home_server ]; then
 		home_server=$SCIENCEDATA_IP
 	fi
-	# Check if directory exists
-	dir_exists_http_code=`curl --insecure -H "Depth: 0" -X PROPFIND -o /dev/null -w "%{http_code}" \
-	-u ${owner}: "https://${home_server}/${web_prefix}/${nfs_storage_path}/" 2> /dev/null`
-	# Create if not
-	if [ "$dir_exists_http_code" != "207" ] && [ -z "$dryrun" ]; then
-		echo "INFO: https://${home_server}/${web_prefix}/${nfs_storage_path}/ does NOT exist" >> "$logfile"
-		dir_create_http_code=$(curl --insecure -X MKCOL -o /dev/null -w "%{http_code}" -u ${owner}: \
-								"https://${home_server}/${web_prefix}/${nfs_storage_path}/" 2> /dev/null)
-		if [[ $dir_create_http_code != 201 ]]; then
-			echo "WARNING: Failed to create storage directory" >> "$logfile"
-		fi
+	# Make the folder to mount if it does not exist, a level at a time (MKCOL makes
+	# one level): /storage/<path> and /files/<path> alike - an NFS mount of a missing
+	# folder fails and leaves the pod waiting. (This used ${nfs_storage_path} for
+	# both, i.e. for a /files/ mount it checked the files root and made nothing.)
+	if [ -z "$dryrun" ]; then
+		dav_path=""
+		while IFS= read -r level; do
+			dav_path="${dav_path}/$(jq -rn --arg p "$level" '$p|@uri')"
+			dir_exists_http_code=`curl -sS --max-time 30 --insecure -H "Depth: 0" -X PROPFIND -o /dev/null -w "%{http_code}" \
+			-u ${owner}: "https://${home_server}/${web_prefix}${dav_path}/" 2> /dev/null`
+			if [ "$dir_exists_http_code" != "207" ]; then
+				echo "INFO: https://${home_server}/${web_prefix}${dav_path}/ does NOT exist - creating it" >> "$logfile"
+				dir_create_http_code=$(curl -sS --max-time 30 --insecure -X MKCOL -o /dev/null -w "%{http_code}" -u ${owner}: \
+										"https://${home_server}/${web_prefix}${dav_path}/" 2> /dev/null)
+				if [[ $dir_create_http_code != 201 ]]; then
+					echo "WARNING: Failed to create ${web_prefix}${dav_path} (HTTP $dir_create_http_code)" >> "$logfile"
+					break
+				fi
+			fi
+		done < <(echo "${nfs_path}" | tr '/' '\n' | grep -v '^$')
 	fi
 	nfs_volume_path=/${prefix}/${owner}/${suffix}${nfs_path}
-	nfs_volume_name="nfs-${home_server}-${owner_str}-$(sed 's|[/\. ]|-|g' <<< ${prefix})-$(echo ${nfs_path} | sed 's|[/\. ]|-|g' | awk '{print tolower($0)}')"
+	nfs_volume_name=$(k8s_name "nfs-${home_server}-${owner_str}-$(sed 's|[/\. ]|-|g' <<< ${prefix})-$(echo ${nfs_path} | sed 's|[/\. ]|-|g' | awk '{print tolower($0)}')")
 	nfs_claim_name=$nfs_volume_name # just use the same name
 	if [ $home_server ]; then
 		# Check if the volume is already mounted
@@ -468,7 +508,7 @@ fi
 
 if [ -n "$local_storage_path" ]; then
 	while read lsp; do
-		local_storage_name=`echo $lsp | sed 's|[/\. ]|-|g' | awk '{print tolower($0)}'`
+		local_storage_name=$(k8s_name "`echo $lsp | sed 's|[/\. ]|-|g' | awk '{print tolower($0)}'`")
 		# Check if directory exists - TODO: perhaps drop this - the directory only needs to exist on the workers
 		#if [ -d "$lsp" ]; then
 			kubectl get pv | grep "local-${local_storage_name}" >& /dev/null
@@ -528,10 +568,16 @@ if [[ -n $pod_http_port ]]; then
 else
   reverse_proxy_port=''
 fi
-# Block web access for others than the current client IP - as for SSH and extra ports
-if [[ -n "$allowed_ip" && -n "$reverse_proxy_port" ]]; then
+# Web access: the owner's last choice for this pod name (set_allowed_ips -w) wins over
+# the manifest's catalog/public-web. Public: no rules on the web port. Private: closed to
+# all but the allowed address - and with no address given, closed (it used to be open).
+stored_web_access=`grep "^$pod_name:" "$WEB_ACCESS_FILE" 2>/dev/null | tail -1 | awk -F: '{print $NF}'`
+case "$stored_web_access" in public|private) web_access=$stored_web_access;; esac
+if [[ -n "$reverse_proxy_port" && "$web_access" != "public" ]]; then
 	$run sudo /usr/local/sbin/pod_iptables -t raw -A PREROUTING -p tcp --dport $reverse_proxy_port -j DROP
-	$run sudo /usr/local/sbin/pod_iptables -t raw -I PREROUTING -p tcp --dport $reverse_proxy_port -s $allowed_ip -j ACCEPT
+	if [ -n "$allowed_ip" ]; then
+		$run sudo /usr/local/sbin/pod_iptables -t raw -I PREROUTING -p tcp --dport $reverse_proxy_port -s $allowed_ip -j ACCEPT
+	fi
 fi
 
 # This is picked up by start.sh inside the container (for ScienceData-enabled containers)
@@ -549,7 +595,7 @@ modified_yaml=$( cat $yaml_file )
 # Deal with local mounts (/usr/local/software and CVMFS repositories)
 if [ -n "$local_storage_mountpath" ]; then
 	while read lsp; do
-		local_storage_name=`echo $lsp | sed 's|[/\. ]|-|g' | awk '{print tolower($0)}'`
+		local_storage_name=$(k8s_name "`echo $lsp | sed 's|[/\. ]|-|g' | awk '{print tolower($0)}'`")
 		# pop off the first element
 		lsm=`echo $local_storage_mountpath | sed -E 's|^([^,]+),(.*)|\1|'`
 		local_storage_mountpath=`echo $local_storage_mountpath | sed -E 's|^([^,]+),||'`
@@ -702,12 +748,15 @@ if [[ -n $ssh_public_key ]]; then
 			exit 2
 		fi
 	fi
-	# Block SSH access for others than the current client IP
-	if [[ -n "$allowed_ip" && -n "$ssh_port" ]]; then
+	# Block SSH access for others than the current client IP - always: with no address
+	# given, SSH is closed (it used to be open to the world)
+	if [ -n "$ssh_port" ]; then
 		# Block access from everywhere
 		$run sudo /usr/local/sbin/pod_iptables -t raw -A PREROUTING -p tcp --dport $ssh_port -j DROP
 		# Allow access from $allowed_ip
-		$run sudo /usr/local/sbin/pod_iptables -t raw -I PREROUTING -p tcp --dport $ssh_port -s $allowed_ip -j ACCEPT
+		if [ -n "$allowed_ip" ]; then
+			$run sudo /usr/local/sbin/pod_iptables -t raw -I PREROUTING -p tcp --dport $ssh_port -s $allowed_ip -j ACCEPT
+		fi
 	fi
 fi
 
@@ -791,14 +840,17 @@ if [ -n "$pod_extra_ports" ]; then
 			else
 				final_pod_extra_ports="$node_port $final_pod_extra_ports"
 				node_port_line="nodePort: $node_port"
-				# Block access for others than the current client IP
-				if [[ -n "$allowed_ip" && -n "$node_port" ]]; then
+				# Block access for others than the current client IP - always: with no
+				# address given, the port is closed (it used to be open to the world)
+				if [ -n "$node_port" ]; then
 					# Block access from everywhere
 					$run sudo /usr/local/sbin/pod_iptables -t raw -A PREROUTING -p tcp --dport $node_port -j DROP
 					$run sudo /usr/local/sbin/pod_iptables -t raw -A PREROUTING -p udp --dport $node_port -j DROP
 					# Allow access from $allowed_ip
-					$run sudo /usr/local/sbin/pod_iptables -t raw -I PREROUTING -p tcp --dport $node_port -s $allowed_ip -j ACCEPT
-					$run sudo /usr/local/sbin/pod_iptables -t raw -I PREROUTING -p udp --dport $node_port -s $allowed_ip -j ACCEPT
+					if [ -n "$allowed_ip" ]; then
+						$run sudo /usr/local/sbin/pod_iptables -t raw -I PREROUTING -p tcp --dport $node_port -s $allowed_ip -j ACCEPT
+						$run sudo /usr/local/sbin/pod_iptables -t raw -I PREROUTING -p udp --dport $node_port -s $allowed_ip -j ACCEPT
+					fi
 				fi
 			fi
 		fi
@@ -839,7 +891,7 @@ fi
 if [ -n "$create_local_volume" ]; then
 	echo "Creating volumes $create_local_volume" >> "$logfile"
 	while read lsp; do
-		local_storage_name=`echo $lsp | sed 's|[/\. ]|-|g' | awk '{print tolower($0)}'`
+		local_storage_name=$(k8s_name "`echo $lsp | sed 's|[/\. ]|-|g' | awk '{print tolower($0)}'`")
 		echo "---"
 		cat "$LOCAl_VOLUME_YAML_FILE" | \
 		sed "s|LOCAL_VOLUME_NAME|local-${local_storage_name}|g" | \
@@ -851,7 +903,7 @@ fi
 if [ -n "$create_local_claim" ]; then
 	echo "Creating volume claims $create_local_claim" >> "$logfile"
 	while read lsp; do
-		local_storage_name=`echo $lsp | sed 's|[/\. ]|-|g' | awk '{print tolower($0)}'`
+		local_storage_name=$(k8s_name "`echo $lsp | sed 's|[/\. ]|-|g' | awk '{print tolower($0)}'`")
 		echo "---"
 		cat "$LOCAL_CLAIM_YAML_FILE" | \
 		sed "s|LOCAL_CLAIM_NAME|local-claim-${local_storage_name}|g" | \

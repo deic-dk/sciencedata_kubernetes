@@ -1,0 +1,11 @@
+# Networks allowed to reach the master's public address (kube_public_gate).
+# Copy to /usr/local/etc/kube/allowed_nets.txt; one CIDR per line, '#' comments.
+# Partner networks (collaborators abroad etc.) are added locally.
+# Danish research network (Forskningsnettet, AS1835)
+130.225.0.0/16
+130.226.0.0/16
+192.38.0.0/17
+193.163.46.0/24
+193.3.238.0/24
+# Aarhus University's own AS62138 (not announced by AS1835)
+185.45.20.0/22

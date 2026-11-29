@@ -1,0 +1,15 @@
+### license-relay ###
+# Tunnel endpoint for the license relay (system_yaml/license_relay.yaml): the chisel
+# client on DTU's gbar login nodes connects here over HTTPS/WebSocket. Only gbar's
+# addresses get through; everyone else gets 403. Install as /etc/caddy/sites/license-relay.caddy
+
+https://kube.sciencedata.dk:4443 {
+	@gbar remote_ip 192.38.95.134 192.38.95.135
+	handle @gbar {
+		reverse_proxy http://license-relay:8080
+	}
+	respond 403
+	log {
+		output file /var/log/caddy/license-relay.log
+	}
+}

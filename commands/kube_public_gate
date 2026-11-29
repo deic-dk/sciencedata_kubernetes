@@ -1,0 +1,40 @@
+#!/bin/sh
+# kube_public_gate [--off] - the master's public addresses only for the allowed networks.
+#
+# New TCP connections to a public address of this node (pod web/SSH/extra ports, Caddy,
+# the license relay) are dropped unless they come from the internal 10.0.0.0/8 or a
+# network in /usr/local/etc/kube/allowed_nets.txt (one CIDR per line, '#' comments):
+# the research network and partners - see allowed_nets.txt.example.
+# Not gated: 22 (sshd, limited by hosts.allow) and 80 (Caddy's certificate renewal).
+# Replies to the node's own connections are not new connections and pass. The chain
+# (raw table) sits before the pods' allowed-address rules, which still apply within the
+# allowed networks. Run from /etc/rc.local; rerun after editing the list.
+LIST=/usr/local/etc/kube/allowed_nets.txt
+CHAIN=SD_PUBLIC
+PUBLIC=$(ip -o -4 addr show scope global | awk '{sub("/.*", "", $4); print $4}' | \
+	grep -v -E '^(10|127)\.|^172\.(1[6-9]|2[0-9]|3[01])\.|^192\.168\.')
+
+# remove the jumps (also for an address the node no longer has)
+iptables -t raw -S PREROUTING | grep -- "-j $CHAIN\$" | sed 's/^-A /-D /' | while read -r rule; do
+	iptables -t raw $rule
+done
+if [ "$1" = "--off" ]; then
+	iptables -t raw -F $CHAIN 2>/dev/null; iptables -t raw -X $CHAIN 2>/dev/null
+	logger -t kube_public_gate "off"; exit 0
+fi
+[ -n "$PUBLIC" ] || { echo "kube_public_gate: no public address - nothing to do"; exit 0; }
+[ -r "$LIST" ] || { echo "kube_public_gate: no $LIST - gate not set" >&2; exit 1; }
+iptables -t raw -N $CHAIN 2>/dev/null || iptables -t raw -F $CHAIN
+iptables -t raw -A $CHAIN -s 10.0.0.0/8 -j RETURN
+n=0
+for net in $(grep -v '^[[:space:]]*#' "$LIST" | awk '{print $1}' | grep .); do
+	case "$net" in *[!0-9./]*) echo "kube_public_gate: bad CIDR $net - skipped" >&2; continue;; esac
+	iptables -t raw -A $CHAIN -s "$net" -j RETURN && n=$((n + 1))
+done
+iptables -t raw -A $CHAIN -j DROP
+# after the loopback rule (position 1), before the pods' rules
+for a in $PUBLIC; do
+	iptables -t raw -I PREROUTING 2 -d $a/32 -p tcp --syn -m multiport ! --dports 22,80 -j $CHAIN
+done
+logger -t kube_public_gate "on: $n networks, public $(echo $PUBLIC)"
+echo "kube_public_gate: on, $n networks, public $(echo $PUBLIC)"

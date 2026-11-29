@@ -1,0 +1,91 @@
+# License relay: lets pods reach DTU's MATLAB and Mathematica license servers, which
+# only answer inside DTU's network. A chisel client run from login.gbar.dtu.dk dials
+# OUT to this chisel server (over HTTPS, via kube's Caddy - license-relay.caddy) and
+# opens reverse ports here; pods use them as licenses:1711, licenses:1712 and
+# licenses:16286. Nothing listens on a public address; the tunnel endpoint answers
+# only gbar's addresses (Caddy), and the gbar user may open only these three ports
+# (authfile). Replaces the ssh tunnels from Frederik's desktop/gbar to silo2.
+#
+# Before applying, create the secret (see the README, "License relay"):
+#   kubectl create secret generic license-relay --from-file=users.json --from-file=key
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: licenses
+spec:
+  selector:
+    app: license-relay
+  ports:
+  - name: matlab-lmgrd
+    port: 1711
+    targetPort: 1711
+  - name: matlab-vendor
+    port: 1712
+    targetPort: 1712
+  - name: mathematica
+    port: 16286
+    targetPort: 16286
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: license-relay
+spec:
+  selector:
+    app: license-relay
+  ports:
+  - name: tunnel
+    port: 8080
+    targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: license-relay
+  labels:
+    app: license-relay
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: license-relay
+  template:
+    metadata:
+      labels:
+        app: license-relay
+        # As pdfsign: get_containers cloud lists the pod, and license_relay_host.sh
+        # (cron.hourly on kube) writes its address into /etc/hosts as license-relay.
+        user: cloud
+        domain: ""
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      containers:
+      - name: license-relay
+        image: jpillora/chisel:1.10.1
+        args: ["server", "--reverse", "--port", "8080",
+               "--authfile", "/auth/users.json", "--keyfile", "/auth/key"]
+        ports:
+        - containerPort: 8080
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 65534
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        resources:
+          requests: {cpu: 10m, memory: 16Mi}
+          limits: {cpu: 500m, memory: 128Mi}
+        volumeMounts:
+        - name: auth
+          mountPath: /auth
+          readOnly: true
+      volumes:
+      - name: auth
+        secret:
+          secretName: license-relay
+          defaultMode: 0444

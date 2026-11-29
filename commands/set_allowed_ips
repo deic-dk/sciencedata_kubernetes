@@ -1,16 +1,27 @@
 #!/bin/bash
 
-# set_allowed_ips $pod_name $allowed_ips
+# set_allowed_ips [-u owner] [-w public|private] [-d] $pod_name $allowed_ips
+#
+# SSH and extra ports: open only to $allowed_ips (comma-separated CIDRs); an empty list
+# closes them ("0.0.0.0/0" opens them to everyone - explicitly).
+# Web (https) port: public - open to everyone, no rules; private - like the SSH port.
+# -w sets it and is remembered per pod name in $WEB_ACCESS_FILE (run_pod uses it when
+# the pod is started again); without -w the web port keeps what it has.
 
 user=""
 run=""
 logfile='/var/log/kube.log'
+WEB_ACCESS_FILE="/usr/local/etc/kube/pod_web_access.txt"
+web_access=""
 TMPDIR="/tmp"
 
-while getopts "u:d" flag; do
+while getopts "u:w:d" flag; do
 	case "$flag" in
 		u)
 			user=$OPTARG
+			;;
+		w)
+			web_access=$OPTARG
 			;;
 		d)
 			run="echo"
@@ -31,7 +42,11 @@ pod_name=$1 # name of pod
 allowed_ips=$2 # comma-separated list of CIDRs - no whitespace
 
 if [[ -z "$pod_name" ]]; then
-	echo "Usage:  set_allowed_ips pod_name allowed_ips" >&2
+	echo "Usage:  set_allowed_ips [-u owner] [-w public|private] pod_name allowed_ips" >&2
+	exit 1
+fi
+if [[ -n "$web_access" && "$web_access" != "public" && "$web_access" != "private" ]]; then
+	echo "ERROR: -w must be public or private" >&2
 	exit 1
 fi
 
@@ -51,87 +66,84 @@ if [ -n "$user" ]; then
 	fi
 fi
 
-# Find SSH port of pod
-ssh_port=`kubectl get services --all-namespaces | grep " NodePort " | grep " $pod_name\-ssh " | sed -E 's|.*:(.*[0-9]+)/TCP.*|\1|'`
+IPT="sudo /usr/local/sbin/pod_iptables"
 
-# Only for pods with SSH: with an empty $ssh_port the greps below would match
-# every pod's rules
-if [ -n "$ssh_port" ]; then
-
-	# An empty $allowed_ips means "allow all": no DROP rule for the port. Otherwise
-	# the DROP rule must exist (the ACCEPT rules below are inserted in front of it).
-	# (The count is taken before the if: inside it $? would be the [ -z ] test's,
-	# which appended one more DROP on every call and, when clearing, removed only
-	# one of them - leaving the port closed.)
-	drops=`sudo /usr/local/sbin/pod_iptables -t raw -S PREROUTING | grep DROP | grep -c "dport $ssh_port "`
-	if [ -z "$allowed_ips" ]; then
-		for i in $(seq 1 $drops); do
-			$run sudo /usr/local/sbin/pod_iptables -t raw -D PREROUTING -p tcp --dport $ssh_port -j DROP
-		done
-	else
-		# Exactly one DROP rule: add it if missing, remove any duplicates
-		[ $drops -eq 0 ] && $run sudo /usr/local/sbin/pod_iptables -t raw -A PREROUTING -p tcp --dport $ssh_port -j DROP
+# Exactly one DROP rule per protocol for the port, and an ACCEPT rule per allowed address
+# in front of it. No addresses: just the DROP - closed.
+restrict_port() {
+	local port=$1; shift
+	local proto drops line cmd allowed_ip
+	for proto in "$@"; do
+		drops=`$IPT -t raw -S PREROUTING | grep DROP | grep "\-p $proto " | grep -c "dport $port "`
+		[ $drops -eq 0 ] && $run $IPT -t raw -A PREROUTING -p $proto --dport $port -j DROP
 		for i in $(seq 2 $drops); do
-			$run sudo /usr/local/sbin/pod_iptables -t raw -D PREROUTING -p tcp --dport $ssh_port -j DROP
+			$run $IPT -t raw -D PREROUTING -p $proto --dport $port -j DROP
 		done
-	fi
-
-	# Delete ACCEPT rules for this port
-	# E.g. iptables -t raw -I PREROUTING -p tcp --dport $ssh_port -s $allowed_ip -j ACCEPT
-	sudo /usr/local/sbin/pod_iptables -t raw -S PREROUTING | grep ACCEPT | grep "dport $ssh_port" | while read line; do
-		allowed_ip=`echo $line | sed -E 's|.* -s (\S+) .*|\1|'`
-		cmd=`echo $line | sed -E 's|-A PREROUTING|-t raw -D PREROUTING|'`
-		$run sudo /usr/local/sbin/pod_iptables $cmd
 	done
-
-	# Add new rules
+	remove_accepts $port
 	echo $allowed_ips | sed "s|,|\n|g" | while read allowed_ip; do
 		if [ -n "$allowed_ip" ]; then
-				$run sudo /usr/local/sbin/pod_iptables -t raw -I PREROUTING -p tcp --dport $ssh_port -s $allowed_ip -j ACCEPT
+			for proto in "$@"; do
+				$run $IPT -t raw -I PREROUTING -p $proto --dport $port -s $allowed_ip -j ACCEPT
+			done
 		fi
 	done
+}
 
+# No rules for the port: open to everyone
+open_port() {
+	local port=$1 proto drops
+	for proto in tcp udp; do
+		drops=`$IPT -t raw -S PREROUTING | grep DROP | grep "\-p $proto " | grep -c "dport $port "`
+		for i in $(seq 1 $drops); do
+			$run $IPT -t raw -D PREROUTING -p $proto --dport $port -j DROP
+		done
+	done
+	remove_accepts $port
+}
+
+# E.g. iptables -t raw -I PREROUTING -p tcp --dport $port -s $allowed_ip -j ACCEPT
+remove_accepts() {
+	$IPT -t raw -S PREROUTING | grep ACCEPT | grep "dport $1 " | while read line; do
+		cmd=`echo $line | sed -E 's|-A PREROUTING|-t raw -D PREROUTING|'`
+		$run $IPT $cmd
+	done
+}
+
+# SSH port
+ssh_port=`kubectl get services --all-namespaces | grep " NodePort " | grep " $pod_name\-ssh " | sed -E 's|.*:(.*[0-9]+)/TCP.*|\1|'`
+if [ -n "$ssh_port" ]; then
+	restrict_port $ssh_port tcp
 fi
 
-# Iterate over extra ports of pod - and its https (Caddy) port, podInfo[10]
-{ kubectl get services --all-namespaces | grep " NodePort " | grep " $pod_name\-extra\-"; echo "${podInfo[10]}"; } | \
+# Extra ports
+kubectl get services --all-namespaces | grep " NodePort " | grep " $pod_name\-extra\-" | \
 sed -E 's|.*:(.*[0-9]+)/TCP.*|\1|' | grep . | \
 while read extra_port; do
-
-	# An empty $allowed_ips means "allow all": no DROP rules for the port (clearing
-	# the restriction used to delete only the ACCEPT rules and leave the DROP, which
-	# locked everyone out - silo1 2026-10-13). Otherwise the DROP rules must exist.
-	for proto in tcp udp; do
-		drops=`sudo /usr/local/sbin/pod_iptables -t raw -S PREROUTING | grep DROP | grep "\-p $proto" | grep -c "dport $extra_port "`
-		if [ -z "$allowed_ips" ]; then
-			for i in $(seq 1 $drops); do
-				$run sudo /usr/local/sbin/pod_iptables -t raw -D PREROUTING -p $proto --dport $extra_port -j DROP
-			done
-		else
-			[ $drops -eq 0 ] && $run sudo /usr/local/sbin/pod_iptables -t raw -A PREROUTING -p $proto --dport $extra_port -j DROP
-			for i in $(seq 2 $drops); do
-				$run sudo /usr/local/sbin/pod_iptables -t raw -D PREROUTING -p $proto --dport $extra_port -j DROP
-			done
-		fi
-	done
-	
-	# Delete ACCEPT rules for this port
-	# E.g. iptables -t raw -I PREROUTING -p tcp --dport $extra_port -s $allowed_ip -j ACCEPT
-	sudo /usr/local/sbin/pod_iptables -t raw -S PREROUTING | grep ACCEPT | grep "dport $extra_port " | while read line; do
-		allowed_ip=`echo $line | sed -E 's|.* -s (\S+) .*|\1|'`
-		cmd=`echo $line | sed -E 's|-A PREROUTING|-t raw -D PREROUTING|'`
-		$run sudo /usr/local/sbin/pod_iptables $cmd
-	done
-	
-	# Add new rules
-	echo $allowed_ips | sed "s|,|\n|g" | while read allowed_ip; do
-		if [ -n "$allowed_ip" ]; then
-			$run sudo /usr/local/sbin/pod_iptables -t raw -I PREROUTING -p tcp --dport $extra_port -s $allowed_ip -j ACCEPT
-			$run sudo /usr/local/sbin/pod_iptables -t raw -I PREROUTING -p udp --dport $extra_port -s $allowed_ip -j ACCEPT
-		fi
-	done
-
+	restrict_port $extra_port tcp udp
 done
 
-
-
+# Web (https, kube's Caddy) port, podInfo[10]
+https_port="${podInfo[10]}"
+if [ -n "$web_access" ]; then
+	# Remember the choice for this pod name
+	if [ -z "$run" ]; then
+		sed -i -E "/^$pod_name:/d" "$WEB_ACCESS_FILE" 2>/dev/null
+		echo "$pod_name:$web_access" >> "$WEB_ACCESS_FILE"
+	fi
+	echo "Web access of $pod_name: $web_access" >> "$logfile"
+elif [ -n "$https_port" ]; then
+	# Keep what the port has: no DROP rule means public
+	if [ `$IPT -t raw -S PREROUTING | grep DROP | grep -c "dport $https_port "` -eq 0 ]; then
+		web_access=public
+	else
+		web_access=private
+	fi
+fi
+if [ -n "$https_port" ]; then
+	if [ "$web_access" = "public" ]; then
+		open_port $https_port
+	else
+		restrict_port $https_port tcp udp
+	fi
+fi
