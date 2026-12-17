@@ -90,6 +90,31 @@ k8s_name() {
 	echo "${clean:0:253}"
 }
 
+# Ports for pods are chosen long before anything listens on them: Caddy starts when the pod
+# has an address (up to an hour for a big image pull), the NodePort service a little after
+# the choice. Two run_pods at the same time (guest pods start often) could pick the same
+# port - for HTTPS the first Caddy to start then got all the traffic (2026-12-17). So a port
+# is CLAIMED the moment it is picked: an atomic mkdir, holding the pod's name. A claim counts
+# while that pod exists, and is taken over when it is gone - no time limit.
+# claim_port PORT KIND  (KIND: https | nodeport - SSH and extra ports share the NodePort range)
+PORT_CLAIMS="${TMPDIR:-/tmp}/port_claims"
+mkdir -p "$PORT_CLAIMS"
+claim_port() {
+	local d="$PORT_CLAIMS/$2-$1" owner
+	if mkdir "$d" 2>/dev/null; then
+		echo "$pod_name" > "$d/pod"
+		return 0
+	fi
+	owner=$(cat "$d/pod" 2>/dev/null)
+	[[ "$owner" == "$pod_name" ]] && return 0      # this pod's own claim (pod recreated)
+	[[ -z "$owner" ]] && return 1                  # being claimed right now
+	kubectl get pod "$owner" >/dev/null 2>&1 && return 1
+	# the claiming pod is gone: take the claim over (if nobody else does first)
+	rm -rf "$d"
+	mkdir "$d" 2>/dev/null || return 1
+	echo "$pod_name" > "$d/pod"
+}
+
 start_reverse_proxy() {
 	# Wait (up to an hour) for the pod to get an address. A pod can sit in Pending
 	# for a long time (volume claim not bound yet, node cordoned, big image pull);
@@ -549,20 +574,21 @@ if [[ -n $pod_http_port ]]; then
 		reserved_https_port=`grep ^$pod_base_name: "$HTTPS_PORTS_FILE" | awk -F: '{print $NF}'`
 	fi
 	if [ -n "$reserved_https_port" ]; then
-		# Check if somebody's using it
-		if [ -z "`kubectl get -o wide services | grep NodePort | grep :$reserved_https_port/ 2>/dev/null`" ]; then
-			if [ "$reserved_https_port" != 443 -a "$reserved_https_port" != 22 ]; then
-				reverse_proxy_port=$reserved_https_port
-			fi
+		# Check if somebody's using it (an HTTPS port is a Caddy, not a NodePort service)
+		if [ "$reserved_https_port" != 443 -a "$reserved_https_port" != 22 ] && claim_port $reserved_https_port https; then
+			reverse_proxy_port=$reserved_https_port
 		else
 			echo "Requested port, $reserved_https_port, in use" >> "$logfile"
 		fi
-	else
-		for reverse_proxy_port in {2000..3000}; do
-			# Check if somebody's reserved it
-			grep ":$reverse_proxy_port$" "$HTTPS_PORTS_FILE" >&/dev/null && continue 
-			ps aux | grep "caddy run .*\-\-config ${TMPDIR}/Caddyfile-.*-" >& /dev/null || break
-			ps auxw | grep caddy | grep -v "/etc/caddy/Caddyfile" | grep -v grep | grep -E "caddy run .*\-\-config ${TMPDIR}/Caddyfile-.*-${reverse_proxy_port}" >&/dev/null || break
+	fi
+	if [ -z "$reverse_proxy_port" ]; then
+		for port in {2000..3000}; do
+			# Check if somebody's reserved it, runs a proxy on it, or has claimed it
+			grep ":$port$" "$HTTPS_PORTS_FILE" >&/dev/null && continue
+			ps auxw | grep caddy | grep -v "/etc/caddy/Caddyfile" | grep -v grep | grep -E "caddy run .*\-\-config ${TMPDIR}/Caddyfile-[0-9.]+-${port}-" >&/dev/null && continue
+			claim_port $port https || continue
+			reverse_proxy_port=$port
+			break
 		done
 	fi
 else
@@ -738,9 +764,10 @@ if [[ -n $ssh_public_key ]]; then
 		### Anyway - for this we start at 30000
 		active_ports=`kubectl  get services --all-namespaces | grep NodePort | sed -E 's|.*:(.*[0-9]+)/TCP.*|\1|' | sort -n`
 		for ssh_port in {30000..32768}; do
-			# Check if somebody's reserved or using it
-			grep ":$ssh_port$" "$SSH_PORTS_FILE" >&/dev/null && continue 
+			# Check if somebody's reserved, using or claimed it
+			grep ":$ssh_port$" "$SSH_PORTS_FILE" >&/dev/null && continue
 			echo $active_ports | grep -E "(^|\s+)$ssh_port(\s+|$)" >& /dev/null && continue
+			claim_port $ssh_port nodeport || continue
 			break
 		done
 		if [[ -z "$ssh_port" || $ssh_port == 32768 ]]; then
@@ -826,13 +853,15 @@ if [ -n "$pod_extra_ports" ]; then
 		if [[ -z "$node_port_line" ]]; then
 			active_ports=`kubectl  get services --all-namespaces | grep NodePort | sed -E 's|.*:(.*[0-9]+)/TCP.*|\1|' | sort -n`
 			for node_port in {30000..32768}; do
-				# Don't use the SSH port
+				# Don't use the SSH port, or a port already picked for this pod
 				if [ "$node_port" == "$ssh_port" ]; then
 					continue
 				fi
-				# Check if somebody's reserved or using it
-				grep -E "(:| )$node_port( |$)" "$EXTRA_PORTS_FILE" >&/dev/null && continue 
+				echo " $final_pod_extra_ports " | grep -q " $node_port " && continue
+				# Check if somebody's reserved, using or claimed it
+				grep -E "(:| )$node_port( |$)" "$EXTRA_PORTS_FILE" >&/dev/null && continue
 				echo $active_ports | grep -E "(^|\s+)$node_port(\s+|$)" >& /dev/null && continue
+				claim_port $node_port nodeport || continue
 				break
 			done
 			if [[ -z "$node_port" || $node_port == 32768 ]]; then
