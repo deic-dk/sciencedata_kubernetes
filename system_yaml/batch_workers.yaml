@@ -7,8 +7,7 @@
 #   kubectl delete pod batch-worker-batch batch-worker-cuda-batch batch-worker-whisper-batch
 #   kubectl apply -f system_yaml/batch_workers.yaml
 #
-# HOME_SERVER is still the OLD service (10.2.0.13): moving batch's identity to the new
-# service is a separate step (server + workers together).
+# HOME_SERVER is batch's home on the new service (lab, 10.2.0.20); batch had no files to move.
 ---
 # General-purpose worker.
 apiVersion: apps/v1
@@ -39,9 +38,9 @@ spec:
         - name: SD_UID
           value: 'batch'
         - name: HOME_SERVER        # where the worker fetches batch's key/cert (getkey/getcert)
-          value: '10.2.0.13'
+          value: '10.2.0.20'
         - name: PUBLIC_HOME_SERVER
-          value: 'sciencedata.dk'
+          value: 'lab.sciencedata.dk'
         - name: HOME_SERVER_PROTOCOL
           value: 'https'
         - name: PEERS_IMAGE
@@ -95,9 +94,9 @@ spec:
         - name: SD_UID
           value: 'batch'
         - name: HOME_SERVER        # where the worker fetches batch's key/cert (getkey/getcert)
-          value: '10.2.0.13'
+          value: '10.2.0.20'
         - name: PUBLIC_HOME_SERVER
-          value: 'sciencedata.dk'
+          value: 'lab.sciencedata.dk'
         - name: HOME_SERVER_PROTOCOL
           value: 'https'
         - name: PEERS_IMAGE
@@ -152,9 +151,9 @@ spec:
         - name: SD_UID
           value: 'batch'
         - name: HOME_SERVER        # where the worker fetches batch's key/cert (getkey/getcert)
-          value: '10.2.0.13'
+          value: '10.2.0.20'
         - name: PUBLIC_HOME_SERVER
-          value: 'sciencedata.dk'
+          value: 'lab.sciencedata.dk'
         - name: HOME_SERVER_PROTOCOL
           value: 'https'
         - name: PEERS_IMAGE

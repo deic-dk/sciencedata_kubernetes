@@ -21,9 +21,9 @@ spec:
         - name: SD_UID
           value: 'batch'
         - name: HOME_SERVER
-          value: '10.2.0.13'
+          value: '10.2.0.20'
         - name: PUBLIC_HOME_SERVER
-          value: 'sciencedata.dk'
+          value: 'lab.sciencedata.dk'
         - name: ONLY_FROM
           value: "10.2.12.1"
         - name: SSL_DN_HEADER
@@ -31,9 +31,9 @@ spec:
         - name: TRUSTED_VOS
           value: "https://batch/vos/default.txt"
         - name: MY_VOS
-          value: "https://sciencedata.dk/sites/batch/vos/anyone.txt"
+          value: "https://lab.sciencedata.dk/sites/batch/vos/anyone.txt"
         - name: RTE_URLS
-          value: "https://sciencedata.dk/sites/batch/rtes/rtes.xml"
+          value: "https://lab.sciencedata.dk/sites/batch/rtes/rtes.xml"
         - name: MY_HOSTNAME
           value: "batch"
         - name: ADMIN_SUBJECT
